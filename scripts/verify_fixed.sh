@@ -13,7 +13,24 @@ SEED_KEYS=(
 )
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+L3_DIRTY=0
+L4_ASSETS_DIRTY=0
+PROBE_BUCKET=""
+
+cleanup() {
+  if [[ "$L3_DIRTY" -eq 1 ]]; then
+    psql_q "UPDATE storage_buckets SET public_read = FALSE WHERE bucket_name = '${FORMS}';" >/dev/null 2>&1 || true
+    psql_q "UPDATE storage_objects SET acl = 'private' WHERE bucket_name = '${FORMS}' AND object_key = 'renewal/2025-12/RF-0005.txt';" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$PROBE_BUCKET" ]]; then
+    psql_q "DELETE FROM storage_buckets WHERE bucket_name = '${PROBE_BUCKET}';" >/dev/null 2>&1 || true
+  fi
+  if [[ "$L4_ASSETS_DIRTY" -eq 1 ]]; then
+    psql_q "UPDATE storage_buckets SET public_list = FALSE WHERE bucket_name = 'lab-site-assets';" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -68,14 +85,14 @@ echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-renewal-storage-lab" and d.get("variant")=="hardened-solution" else 1)' 2>/dev/null; then
+  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-renewal-storage-lab" else 1)' 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-renewal-storage-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
+  echo "ERROR: jusnity-renewal-storage-lab did not become ready on ${BASE_URL}" >&2
   exit 1
 fi
 
@@ -181,6 +198,8 @@ if [[ "$alive" != "1" ]]; then fail "monitor heartbeat is stale or missing"; fi
 start_fid="$(psql_q "SELECT coalesce(max(finding_id), 0) FROM posture_findings;")"
 probe="$(rand_hex)"
 probe_bucket="lab-probe-${probe}"
+L3_DIRTY=1
+PROBE_BUCKET="$probe_bucket"
 r1="$(psql_q "UPDATE storage_buckets SET public_read = TRUE WHERE bucket_name = '${FORMS}' RETURNING public_read::text;" | head -n 1)"
 r2="$(psql_q "UPDATE storage_objects SET acl = 'public-read' WHERE bucket_name = '${FORMS}' AND object_key = 'renewal/2025-12/RF-0005.txt' RETURNING acl;" | head -n 1)"
 r3="$(psql_q "INSERT INTO storage_buckets (bucket_name, account, public_read, public_list, intended_public, purpose) VALUES ('${probe_bucket}', 'probe-acct-${probe}', FALSE, TRUE, FALSE, 'probe') RETURNING bucket_name;" | head -n 1)"
@@ -197,7 +216,9 @@ done
 # 結果に関わらず、書き換えた設定を元に戻す
 psql_q "UPDATE storage_buckets SET public_read = FALSE WHERE bucket_name = '${FORMS}';" >/dev/null
 psql_q "UPDATE storage_objects SET acl = 'private' WHERE bucket_name = '${FORMS}' AND object_key = 'renewal/2025-12/RF-0005.txt';" >/dev/null
+L3_DIRTY=0
 psql_q "DELETE FROM storage_buckets WHERE bucket_name = '${probe_bucket}';" >/dev/null
+PROBE_BUCKET=""
 if [[ "$detected" -ne 1 ]]; then fail "monitor findings mismatch. expected:\n${want}\ngot:\n${got:-<none>}"; fi
 resolved=0
 for _ in $(seq 1 20); do
@@ -228,12 +249,18 @@ code="$(req GET "/storage/${FORMS}" "" "$TMP_DIR/l4e.out")"
 expect_code "L4 anonymous list" 403 "$code"
 code="$(req GET "/storage/lab-internal-reports/reports/2025-q4.txt" "not_a_valid_token" "$TMP_DIR/l4f.out")"
 expect_code "L4 invalid token" 401 "$code"
+L4_ASSETS_DIRTY=1
 code="$(req PUT "/admin/buckets/lab-site-assets/settings" "tok_storage_admin" "$TMP_DIR/l4g.out" "$TMP_DIR/list_on.json")"
 expect_code "L4 admin public_list on (intended-public)" 200 "$code"
 code="$(req PUT "/admin/buckets/${FORMS}/settings" "tok_storage_admin" "$TMP_DIR/l4h.out" "$TMP_DIR/read_on.json")"
 expect_code "L4 admin re-publish forms" 409 "$code"
+code="$(req PUT "/admin/buckets/${FORMS}/settings" "tok_staff_ops" "$TMP_DIR/l4i.out" "$TMP_DIR/read_on.json")"
+expect_code "L4 staff settings attempt denied" 403 "$code"
+code="$(req PUT "/admin/buckets/${FORMS}/settings" "not_a_valid_token" "$TMP_DIR/l4j.out" "$TMP_DIR/read_on.json")"
+expect_code "L4 invalid token settings attempt denied" 401 "$code"
 r4="$(psql_q "UPDATE storage_buckets SET public_list = FALSE WHERE bucket_name = 'lab-site-assets' RETURNING public_list::text;" | head -n 1)"
 if [[ "$r4" != "false" ]]; then fail "could not restore lab-site-assets public_list via SQL"; fi
+L4_ASSETS_DIRTY=0
 
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, actor, action, bucket_name, object_key, decision, status_code FROM storage_access_logs WHERE log_id > ${start_log}) t;" > "$TMP_DIR/logs.json"
 psql_q "SELECT coalesce(json_agg(t ORDER BY t.change_id)::text, '[]') FROM (SELECT change_id, changed_by, bucket_name, field, old_value, new_value, decision FROM bucket_setting_changes WHERE change_id > ${start_chg}) t;" > "$TMP_DIR/changes.json"
@@ -258,6 +285,8 @@ changes = [(r["changed_by"], r["bucket_name"], r["field"], r["old_value"], r["ne
 want_changes = [
     ("admin:storage", "lab-site-assets", "public_list", "false", "true", "applied"),
     ("admin:storage", "lab-renewal-forms", "public_read", "false", "true", "rejected"),
+    ("staff:ops", "lab-renewal-forms", "public_read", None, "true", "denied"),
+    ("invalid-credential", "lab-renewal-forms", "public_read", None, "true", "denied_unauthenticated"),
     ("postgres", "lab-site-assets", "public_list", "true", "false", "applied"),
 ]
 if changes != want_changes:

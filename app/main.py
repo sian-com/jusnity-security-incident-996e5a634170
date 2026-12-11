@@ -79,7 +79,7 @@ def is_staff(who) -> bool:
 
 def log_access(conn, actor: str, action: str, bucket: str, key, decision: str, status: int) -> None:
     """保存先へのアクセスを記録する（申込書の中身・氏名・連絡先・トークンは入れない）。"""
-    conn.execute(  # LAB-L4-ACCESS
+    conn.execute(
         "INSERT INTO storage_access_logs (actor, action, bucket_name, object_key, decision, status_code) "
         "VALUES (%s, %s, %s, %s, %s, %s)",
         (actor, action, bucket[:200], (key[:500] if key else None), decision, status),
@@ -100,8 +100,12 @@ def ready():
 
 def list_bucket(conn, bucket: str, who, actor: str):
     b = bucket_row(conn, bucket)
-    # 存在しない保存先も、一覧を許されていない保存先も、同じ 403 にする（有無を教えない）
-    if b is None or not (is_staff(who) or b["public_list"]):
+    if b is None:
+        if is_staff(who):
+            return respond(conn, actor, "LIST", bucket, None, 404, "not_found", err(404, "not_found"))
+        # 匿名・非職員には存在しない保存先も一覧不可と同じ 403 にする（有無を教えない）
+        return respond(conn, actor, "LIST", bucket, None, 403, "denied", err(403, "access_denied"))
+    if not (is_staff(who) or b["public_list"]):
         return respond(conn, actor, "LIST", bucket, None, 403, "denied", err(403, "access_denied"))
     rows = conn.execute(
         "SELECT object_key, length(body), uploaded_at FROM storage_objects "
@@ -172,7 +176,7 @@ def mail_intake(payload: MailIntake, request: Request):
         now = datetime.datetime.now(datetime.timezone.utc)
         key = f"renewal/{now:%Y-%m}/RF-{uuid.uuid4().hex[:10]}.txt"
         # 取り込んだ申込書は非公開。共有リンクは返さず、職員は認証付きで開く
-        acl = "private"  # LAB-L2-INTAKE
+        acl = "private"
         conn.execute(
             "INSERT INTO storage_objects (bucket_name, object_key, acl, body, uploaded_by) VALUES (%s, %s, %s, %s, %s)",
             (FORMS_BUCKET, key, acl, payload.attachment_text, who["principal"]),
@@ -181,10 +185,23 @@ def mail_intake(payload: MailIntake, request: Request):
                        JSONResponse(status_code=201, content={"object_key": key, "acl": acl}))
 
 
+def record_setting_denial(conn, actor: str, bucket: str, payload: BucketSettings, decision: str) -> None:
+    fields = [
+        (field, str(getattr(payload, field)).lower())
+        for field in ("public_read", "public_list")
+        if getattr(payload, field) is not None
+    ] or [("settings", None)]
+    for field, new_val in fields:
+        conn.execute(
+            "INSERT INTO bucket_setting_changes (changed_by, bucket_name, field, old_value, new_value, decision) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (actor, bucket[:200], field, None, new_val, decision),
+        )
+
+
 def record_rejected(conn, actor: str, b: dict, payload: BucketSettings) -> None:
     for field in ("public_read", "public_list"):
-        new = getattr(payload, field)
-        if new is True and not b[field]:
+        if getattr(payload, field) is True:
             conn.execute(
                 "INSERT INTO bucket_setting_changes (changed_by, bucket_name, field, old_value, new_value, decision) "
                 "VALUES (%s, %s, %s, %s, %s, 'rejected')",
@@ -196,16 +213,19 @@ def record_rejected(conn, actor: str, b: dict, payload: BucketSettings) -> None:
 def put_settings(bucket: str, payload: BucketSettings, request: Request):
     with db() as conn:
         who, bad = principal_of(conn, request)
+        actor = actor_name(who, bad)
         if bad or who is None:
+            record_setting_denial(conn, actor, bucket, payload, "denied_unauthenticated")
             return err(401, "authentication_required")
         if who["role"] != "admin":
+            record_setting_denial(conn, actor, bucket, payload, "denied")
             return err(403, "forbidden")
         b = bucket_row(conn, bucket)
         if b is None:
             return err(404, "not_found")
         wants_public = payload.public_read is True or payload.public_list is True
         # 公開してよいと決めた保存先（intended_public）以外は、公開にする変更を受け付けない
-        if wants_public and not b["intended_public"]:  # LAB-L1-GUARD
+        if wants_public and not b["intended_public"]:
             record_rejected(conn, who["principal"], b, payload)
             return err(409, "public_access_blocked")
         new_read = b["public_read"] if payload.public_read is None else payload.public_read

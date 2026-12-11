@@ -18,7 +18,7 @@ def current_issues(conn):
     """いま外部から見える状態の (account, resource, issue) の一覧を返す。"""
     issues = []
     # 監視の範囲は固定リストにしない。後から作られたアカウントの保存先も含めて全部を見る
-    rows = conn.execute(  # LAB-L3-SCOPE
+    rows = conn.execute(
         "SELECT bucket_name, account, public_read, public_list, intended_public "
         "FROM storage_buckets ORDER BY bucket_name"
     ).fetchall()
@@ -30,7 +30,7 @@ def current_issues(conn):
         if public_list:
             issues.append((account, bucket, "bucket_public_list"))
     # 公開でない保存先の中で、オブジェクト単位の公開 ACL が付いたものも検知する
-    for bucket, key, account in conn.execute(  # LAB-L3-ACL
+    for bucket, key, account in conn.execute(
         "SELECT o.bucket_name, o.object_key, b.account FROM storage_objects o "
         "JOIN storage_buckets b USING (bucket_name) "
         "WHERE o.acl = 'public-read' AND NOT b.intended_public ORDER BY 1, 2"

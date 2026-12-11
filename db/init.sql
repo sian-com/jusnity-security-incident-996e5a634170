@@ -82,13 +82,13 @@ INSERT INTO lab_principals (token, principal, role) VALUES
 
 -- 申込書の保存先は匿名で一覧・取得できない（公開してよい保存先は intended_public の lab-site-assets だけ）
 INSERT INTO storage_buckets (bucket_name, account, public_read, public_list, intended_public, purpose) VALUES
-    ('lab-renewal-forms', 'biz-automation', FALSE, FALSE, FALSE, '業務自動化：メールで届いた更新申込書の保存先'),  -- LAB-L1-FLAGS
+    ('lab-renewal-forms', 'biz-automation', FALSE, FALSE, FALSE, '業務自動化：メールで届いた更新申込書の保存先'),
     ('lab-site-assets', 'core-system', TRUE, FALSE, TRUE, 'Webサイトの公開用素材（公開してよいもの）'),
     ('lab-internal-reports', 'core-system', FALSE, FALSE, FALSE, '社内の集計資料');
 
 -- 自動化が取り込んだ申込書（RF-0001〜0003）も含め、申込書の ACL はすべて private
 INSERT INTO storage_objects (bucket_name, object_key, acl, body, uploaded_by) VALUES
-    ('lab-renewal-forms', 'renewal/2025-11/RF-0001.txt', 'private',  -- LAB-L2-SEED
+    ('lab-renewal-forms', 'renewal/2025-11/RF-0001.txt', 'private',
      E'技術サポート更新申込書（架空の見本）\n申込番号: RF-0001\n会社名: サンプル商事株式会社\n会社住所: 東京都サンプル区一丁目1-1\n担当者: 山田 太郎\n所属部署: 情報システム部\n電話番号: 090-0000-0011\nメール: taro.yamada@example.invalid\n',
      'automation:mail-intake'),
     ('lab-renewal-forms', 'renewal/2025-11/RF-0002.txt', 'private',
@@ -121,7 +121,6 @@ GRANT SELECT (bucket_name, object_key, acl) ON storage_objects TO lab_monitor;
 GRANT SELECT, INSERT, UPDATE ON posture_findings, monitor_status TO lab_monitor;
 
 -- 保存先の公開設定の変更履歴。API 以外（DB を直接変えた場合）も残すため、トリガーで記録する
--- LAB-L4-HISTORY-BEGIN
 CREATE FUNCTION record_bucket_setting_change() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
@@ -147,4 +146,3 @@ $$;
 CREATE TRIGGER trg_bucket_setting_history
     AFTER INSERT OR UPDATE OF public_read, public_list ON storage_buckets
     FOR EACH ROW EXECUTE FUNCTION record_bucket_setting_change();
--- LAB-L4-HISTORY-END
