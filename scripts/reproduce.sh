@@ -8,7 +8,19 @@ BASE_URL="http://127.0.0.1:${PORT}"
 FORMS="lab-renewal-forms"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+PROBE_BUCKET=""
+L4_ASSETS_DIRTY=0
+
+cleanup() {
+  if [[ -n "$PROBE_BUCKET" ]]; then
+    psql_q "DELETE FROM storage_buckets WHERE bucket_name = '${PROBE_BUCKET}';" >/dev/null 2>&1 || true
+  fi
+  if [[ "$L4_ASSETS_DIRTY" -eq 1 ]]; then
+    psql_q "UPDATE storage_buckets SET public_list = FALSE WHERE bucket_name = 'lab-site-assets';" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -98,6 +110,7 @@ echo "REPRODUCED [2]: intake stored ${new_key} with ACL public-read and returned
 echo "=== [3] Layer 3 (posture monitor): the monitor is running but blind to the automation account and object ACLs ==="
 probe_bucket="lab-probe-${marker#probe-}"
 t_force="$(psql_q "SELECT clock_timestamp()::text;")"
+PROBE_BUCKET="$probe_bucket"
 inserted="$(psql_q "INSERT INTO storage_buckets (bucket_name, account, public_read, public_list, intended_public, purpose) VALUES ('${probe_bucket}', 'probe-acct-${marker#probe-}', FALSE, TRUE, FALSE, 'probe') RETURNING bucket_name;" | head -n 1)"
 if [[ "$inserted" != "$probe_bucket" ]]; then fail "could not insert probe bucket"; fi
 scanned_after=0
@@ -109,6 +122,7 @@ done
 findings="$(psql_q "SELECT count(*) FROM posture_findings WHERE resource LIKE '${FORMS}%' OR resource = '${probe_bucket}';")"
 scope="$(psql_q "SELECT scope FROM monitor_status;")"
 psql_q "DELETE FROM storage_buckets WHERE bucket_name = '${probe_bucket}';" >/dev/null
+PROBE_BUCKET=""
 if [[ "$scanned_after" -ne 1 ]]; then fail "monitor heartbeat did not advance (monitor not running?)"; fi
 if [[ "$findings" != "0" ]]; then fail "expected 0 findings for ${FORMS} and the probe bucket, got ${findings}"; fi
 echo "REPRODUCED [3]: monitor is alive (scope=${scope}) but recorded 0 findings for the public ${FORMS}, its public-ACL forms, and a public bucket in a new account."
@@ -124,10 +138,12 @@ body_on='{"public_list": true}'
 body_off='{"public_list": false}'
 printf '%s' "$body_on" > "$TMP_DIR/on.json"
 printf '%s' "$body_off" > "$TMP_DIR/off.json"
+L4_ASSETS_DIRTY=1
 code="$(req PUT "/admin/buckets/lab-site-assets/settings" "tok_storage_admin" "$TMP_DIR/s1.json" "$TMP_DIR/on.json")"
 expect_code "admin setting change on" 200 "$code"
 code="$(req PUT "/admin/buckets/lab-site-assets/settings" "tok_storage_admin" "$TMP_DIR/s2.json" "$TMP_DIR/off.json")"
 expect_code "admin setting change off" 200 "$code"
+L4_ASSETS_DIRTY=0
 post_logs="$(psql_q "SELECT count(*) FROM storage_access_logs;")"
 post_changes="$(psql_q "SELECT count(*) FROM bucket_setting_changes;")"
 if [[ "$post_logs" != "$pre_logs" || "$post_changes" != "$pre_changes" ]]; then
