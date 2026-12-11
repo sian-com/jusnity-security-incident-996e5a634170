@@ -1,0 +1,46 @@
+name: jusnity-lab-d141-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_storage
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_storage"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_storage_app:lab_storage_app_demo_pass@db:5432/lab_storage
+    depends_on:
+      db:
+        condition: service_healthy
+
+  monitor:
+    build: ./app
+    command: ["python", "monitor.py"]
+    environment:
+      DATABASE_URL: postgresql://lab_monitor:lab_monitor_demo_pass@db:5432/lab_storage
+      MONITOR_INTERVAL_SECONDS: "2"
+      # 監視の範囲を、既存システムのアカウントだけに固定している。
+      # 業務自動化のために後から作ったアカウント（biz-automation）は範囲に入っていない。
+      MONITOR_ACCOUNTS: core-system
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23460}:8080"
