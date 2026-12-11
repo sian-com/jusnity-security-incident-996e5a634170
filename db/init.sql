@@ -34,7 +34,7 @@ CREATE TABLE storage_objects (
     PRIMARY KEY (bucket_name, object_key)
 );
 
--- 保存先へのアクセスの記録（main では使われていない）
+-- 保存先へのアクセスの記録（保存先 API が許可・拒否の両方を書く）
 CREATE TABLE storage_access_logs (
     log_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     logged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -46,7 +46,7 @@ CREATE TABLE storage_access_logs (
     status_code INTEGER NOT NULL
 );
 
--- 保存先の設定の変更履歴（main では使われていない）
+-- 保存先の設定の変更履歴（下のトリガーと、API が拒否した変更）
 CREATE TABLE bucket_setting_changes (
     change_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -80,21 +80,21 @@ INSERT INTO lab_principals (token, principal, role) VALUES
     ('tok_automation_bot', 'automation:mail-intake', 'automation'),
     ('tok_storage_admin', 'admin:storage', 'admin');
 
--- 設定の不備：業務自動化で作った申込書の保存先が、匿名で一覧・取得できる設定のまま
+-- 申込書の保存先は匿名で一覧・取得できない（公開してよい保存先は intended_public の lab-site-assets だけ）
 INSERT INTO storage_buckets (bucket_name, account, public_read, public_list, intended_public, purpose) VALUES
-    ('lab-renewal-forms', 'biz-automation', TRUE, TRUE, FALSE, '業務自動化：メールで届いた更新申込書の保存先'),
+    ('lab-renewal-forms', 'biz-automation', FALSE, FALSE, FALSE, '業務自動化：メールで届いた更新申込書の保存先'),  -- LAB-L1-FLAGS
     ('lab-site-assets', 'core-system', TRUE, FALSE, TRUE, 'Webサイトの公開用素材（公開してよいもの）'),
     ('lab-internal-reports', 'core-system', FALSE, FALSE, FALSE, '社内の集計資料');
 
--- 自動化が取り込んだ申込書（RF-0001〜0003）には、共有リンク用の公開 ACL が付いている
+-- 自動化が取り込んだ申込書（RF-0001〜0003）も含め、申込書の ACL はすべて private
 INSERT INTO storage_objects (bucket_name, object_key, acl, body, uploaded_by) VALUES
-    ('lab-renewal-forms', 'renewal/2025-11/RF-0001.txt', 'public-read',
+    ('lab-renewal-forms', 'renewal/2025-11/RF-0001.txt', 'private',  -- LAB-L2-SEED
      E'技術サポート更新申込書（架空の見本）\n申込番号: RF-0001\n会社名: サンプル商事株式会社\n会社住所: 東京都サンプル区一丁目1-1\n担当者: 山田 太郎\n所属部署: 情報システム部\n電話番号: 090-0000-0011\nメール: taro.yamada@example.invalid\n',
      'automation:mail-intake'),
-    ('lab-renewal-forms', 'renewal/2025-11/RF-0002.txt', 'public-read',
+    ('lab-renewal-forms', 'renewal/2025-11/RF-0002.txt', 'private',
      E'技術サポート更新申込書（架空の見本）\n申込番号: RF-0002\n会社名: テスト工業株式会社\n会社住所: 東京都サンプル区二丁目2-2\n担当者: 佐藤 花子\n所属部署: 総務部\n電話番号: 090-0000-0012\nメール: hanako.sato@example.invalid\n',
      'automation:mail-intake'),
-    ('lab-renewal-forms', 'renewal/2025-11/RF-0003.txt', 'public-read',
+    ('lab-renewal-forms', 'renewal/2025-11/RF-0003.txt', 'private',
      E'技術サポート更新申込書（架空の見本）\n申込番号: RF-0003\n会社名: 見本システム株式会社\n会社住所: 東京都サンプル区三丁目3-3\n担当者: 鈴木 一郎\n所属部署: 開発部\n電話番号: 090-0000-0013\nメール: ichiro.suzuki@example.invalid\n',
      'automation:mail-intake'),
     ('lab-renewal-forms', 'renewal/2025-12/RF-0004.txt', 'private',
@@ -119,3 +119,32 @@ GRANT INSERT ON storage_access_logs, bucket_setting_changes TO lab_storage_app;
 GRANT SELECT (bucket_name, account, public_read, public_list, intended_public) ON storage_buckets TO lab_monitor;
 GRANT SELECT (bucket_name, object_key, acl) ON storage_objects TO lab_monitor;
 GRANT SELECT, INSERT, UPDATE ON posture_findings, monitor_status TO lab_monitor;
+
+-- 保存先の公開設定の変更履歴。API 以外（DB を直接変えた場合）も残すため、トリガーで記録する
+-- LAB-L4-HISTORY-BEGIN
+CREATE FUNCTION record_bucket_setting_change() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    who TEXT := coalesce(nullif(current_setting('lab.actor', true), ''), session_user);
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO bucket_setting_changes (changed_by, bucket_name, field, old_value, new_value, decision)
+        VALUES (who, NEW.bucket_name, 'public_read', NULL, NEW.public_read::text, 'applied'),
+               (who, NEW.bucket_name, 'public_list', NULL, NEW.public_list::text, 'applied');
+        RETURN NEW;
+    END IF;
+    IF NEW.public_read IS DISTINCT FROM OLD.public_read THEN
+        INSERT INTO bucket_setting_changes (changed_by, bucket_name, field, old_value, new_value, decision)
+        VALUES (who, NEW.bucket_name, 'public_read', OLD.public_read::text, NEW.public_read::text, 'applied');
+    END IF;
+    IF NEW.public_list IS DISTINCT FROM OLD.public_list THEN
+        INSERT INTO bucket_setting_changes (changed_by, bucket_name, field, old_value, new_value, decision)
+        VALUES (who, NEW.bucket_name, 'public_list', OLD.public_list::text, NEW.public_list::text, 'applied');
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER trg_bucket_setting_history
+    AFTER INSERT OR UPDATE OF public_read, public_list ON storage_buckets
+    FOR EACH ROW EXECUTE FUNCTION record_bucket_setting_change();
+-- LAB-L4-HISTORY-END

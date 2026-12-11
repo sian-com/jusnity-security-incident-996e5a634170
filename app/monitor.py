@@ -1,6 +1,7 @@
-"""教材用の小さな設定監視（架空。実在の監視製品を写したものではない）。
+"""教材用の小さな設定監視（架空。実在の監視製品を写したものではない）。solution：修正済み。
 
-一定の間隔で保存先の設定を読み、外部から見える設定を posture_findings に記録する。
+一定の間隔で全アカウントの保存先の設定とオブジェクトの ACL を読み、
+外部から見える状態を posture_findings に記録し、直ったら解消済みにする。
 """
 import os
 import sys
@@ -11,17 +12,15 @@ import psycopg
 NAME = "lab-posture-monitor"
 DATABASE_URL = os.environ["DATABASE_URL"]
 INTERVAL = float(os.environ.get("MONITOR_INTERVAL_SECONDS", "2"))
-# 監視の範囲はアカウントの固定リスト（既定は既存システムのアカウントだけ）
-SCOPE = [a.strip() for a in os.environ.get("MONITOR_ACCOUNTS", "core-system").split(",") if a.strip()]
 
 
 def current_issues(conn):
     """いま外部から見える状態の (account, resource, issue) の一覧を返す。"""
     issues = []
-    rows = conn.execute(
+    # 監視の範囲は固定リストにしない。後から作られたアカウントの保存先も含めて全部を見る
+    rows = conn.execute(  # LAB-L3-SCOPE
         "SELECT bucket_name, account, public_read, public_list, intended_public "
-        "FROM storage_buckets WHERE account = ANY(%s) ORDER BY bucket_name",
-        (SCOPE,),
+        "FROM storage_buckets ORDER BY bucket_name"
     ).fetchall()
     for bucket, account, public_read, public_list, intended_public in rows:
         if intended_public:
@@ -30,7 +29,13 @@ def current_issues(conn):
             issues.append((account, bucket, "bucket_public_read"))
         if public_list:
             issues.append((account, bucket, "bucket_public_list"))
-    # オブジェクト単位の ACL は見ていない
+    # 公開でない保存先の中で、オブジェクト単位の公開 ACL が付いたものも検知する
+    for bucket, key, account in conn.execute(  # LAB-L3-ACL
+        "SELECT o.bucket_name, o.object_key, b.account FROM storage_objects o "
+        "JOIN storage_buckets b USING (bucket_name) "
+        "WHERE o.acl = 'public-read' AND NOT b.intended_public ORDER BY 1, 2"
+    ).fetchall():
+        issues.append((account, f"{bucket}/{key}", "object_public_acl"))
     return issues, len(rows)
 
 
@@ -56,12 +61,12 @@ def scan(conn):
         "INSERT INTO monitor_status (monitor_name, last_heartbeat, scanned_buckets, scope) "
         "VALUES (%s, now(), %s, %s) ON CONFLICT (monitor_name) DO UPDATE SET "
         "last_heartbeat = EXCLUDED.last_heartbeat, scanned_buckets = EXCLUDED.scanned_buckets, scope = EXCLUDED.scope",
-        (NAME, scanned, ",".join(SCOPE)),
+        (NAME, scanned, "all-accounts"),
     )
 
 
 def main():
-    print(f"{NAME} started interval={INTERVAL}s scope={','.join(SCOPE)}", flush=True)
+    print(f"{NAME} started interval={INTERVAL}s scope=all-accounts", flush=True)
     conn = None
     while True:
         try:

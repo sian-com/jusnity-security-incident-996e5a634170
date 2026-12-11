@@ -1,4 +1,4 @@
-name: jusnity-lab-d141-main
+name: jusnity-lab-d141-solution
 
 services:
   db:
@@ -29,9 +29,7 @@ services:
     environment:
       DATABASE_URL: postgresql://lab_monitor:lab_monitor_demo_pass@db:5432/lab_storage
       MONITOR_INTERVAL_SECONDS: "2"
-      # 監視の範囲を、既存システムのアカウントだけに固定している。
-      # 業務自動化のために後から作ったアカウント（biz-automation）は範囲に入っていない。
-      MONITOR_ACCOUNTS: core-system
+      # 監視の範囲は固定リストで渡さない（monitor.py が全アカウントの保存先を読む）
     depends_on:
       db:
         condition: service_healthy
